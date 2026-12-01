@@ -2,7 +2,9 @@ package gitea
 
 import (
 	"context"
+	"net/url"
 	"testing"
+	"time"
 
 	"github.com/jovandeginste/personalactivity/pkg/activity"
 	"github.com/stretchr/testify/require"
@@ -33,4 +35,40 @@ func TestCommitEventsSkipsEmptyContent(t *testing.T) {
 	events, err := commitEvents(feedEvent{OpType: "commit_repo"})
 	require.NoError(t, err)
 	require.Empty(t, events)
+}
+
+func TestFeedURLIncludesDayPageAndLimit(t *testing.T) {
+	requestURL, err := url.Parse(feedURL("https://gitea.example/api/v1", "jovandeginste", "2026-10-30", 2))
+	require.NoError(t, err)
+	require.Equal(t, "/api/v1/users/jovandeginste/activities/feeds", requestURL.Path)
+	require.Equal(t, "2026-10-30", requestURL.Query().Get("date"))
+	require.Equal(t, "2", requestURL.Query().Get("page"))
+	require.Equal(t, "50", requestURL.Query().Get("limit"))
+}
+
+func TestFeedURLOmitsDateWithoutRange(t *testing.T) {
+	requestURL, err := url.Parse(feedURL("https://gitea.example/api/v1", "jovandeginste", "", 1))
+	require.NoError(t, err)
+	require.False(t, requestURL.Query().Has("date"))
+}
+
+func TestFeedDatesCoversRangeWithMargin(t *testing.T) {
+	from := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC)
+
+	require.Equal(t, []string{"2026-10-24", "2026-10-25", "2026-10-26", "2026-10-27"}, feedDates(activity.Range{From: &from, To: &to}))
+}
+
+func TestFeedDatesFallsBackToSingleUnfilteredQuery(t *testing.T) {
+	require.Equal(t, []string{""}, feedDates(activity.Range{From: nil, To: nil}))
+}
+
+func TestFeedDatesLimitsLargeRanges(t *testing.T) {
+	from := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+
+	days := feedDates(activity.Range{From: &from, To: &to})
+	require.LessOrEqual(t, len(days), maxFeedDays)
+	require.Equal(t, "2025-01-01", days[0])
+	require.Equal(t, "2026-01-01", days[len(days)-1])
 }

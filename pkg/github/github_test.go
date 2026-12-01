@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/jovandeginste/personalactivity/pkg/activity"
 	"github.com/stretchr/testify/require"
@@ -88,4 +89,54 @@ func TestCollectFetchesCommitsAndEvents(t *testing.T) {
 	require.Equal(t, "commented on #885 Fix bug: Looks good!", events[1].Summary)
 	require.Equal(t, "IssueCommentEvent", events[1].Attributes["type"])
 	require.Equal(t, "885", events[1].Attributes["issue"])
+}
+
+func TestCommitQueryIncludesDateRange(t *testing.T) {
+	from := time.Date(2026, 10, 25, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 10, 27, 0, 0, 0, 0, time.UTC)
+
+	require.Equal(t, "author:jo", commitQuery("jo", activity.Range{From: nil, To: nil}))
+	require.Equal(t, "author:jo author-date:2026-10-25..2026-10-27", commitQuery("jo", activity.Range{From: &from, To: &to}))
+	require.Equal(t, "author:jo author-date:>=2026-10-25", commitQuery("jo", activity.Range{From: &from, To: nil}))
+	require.Equal(t, "author:jo author-date:<2026-10-28", commitQuery("jo", activity.Range{From: nil, To: &to}))
+}
+
+func TestCollectSendsDateRangeAndFiltersEvents(t *testing.T) {
+	t.Setenv("GH_CONFIG_DIR", t.TempDir())
+	t.Setenv("GH_HOST", "github.com")
+	t.Setenv("GH_TOKEN", "test-token")
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v3/user", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = fmt.Fprint(w, `{"login":"jovandeginste"}`)
+	})
+	mux.HandleFunc("/api/v3/search/commits", func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "author:jovandeginste author-date:2026-10-30..2026-10-31", r.URL.Query().Get("q"))
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = fmt.Fprint(w, `{"total_count":1,"items":[{"sha":"inside","repository":{"full_name":"jovandeginste/personalactivity"},"commit":{"message":"inside range","author":{"date":"2026-10-30T09:00:00Z"}}}]}`)
+	})
+	mux.HandleFunc("/api/v3/users/jovandeginste/events", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+
+		_, _ = fmt.Fprint(w, `[
+			{"id":"1","type":"WatchEvent","actor":{"login":"jovandeginste"},"repo":{"name":"jovandeginste/personalactivity"},"created_at":"2026-10-30T10:00:00Z","payload":{"action":"started"}},
+			{"id":"2","type":"WatchEvent","actor":{"login":"jovandeginste"},"repo":{"name":"jovandeginste/workout-tracker"},"created_at":"2026-10-20T10:00:00Z","payload":{"action":"started"}}
+		]`)
+	})
+
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	from := time.Date(2026, 10, 30, 0, 0, 0, 0, time.UTC)
+	to := time.Date(2026, 10, 31, 0, 0, 0, 0, time.UTC)
+
+	events, err := Source{baseURL: server.URL + "/api/v3/"}.Collect(context.Background(), activity.Range{From: &from, To: &to})
+	require.NoError(t, err)
+	require.Len(t, events, 2)
+	require.Equal(t, "inside range", events[0].Summary)
+	require.Equal(t, "starred repository", events[1].Summary)
+	require.Equal(t, "jovandeginste/personalactivity", events[1].Topic)
 }

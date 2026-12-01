@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -22,12 +23,19 @@ import (
 	"golang.org/x/crypto/ssh/agent"
 )
 
+const (
+	feedPageSize = 50
+	maxFeedPages = 20
+	maxFeedDays  = 366
+)
+
 type Source struct{ user string }
 
 func New(user string) Source { return Source{user: user} }
 func (Source) Name() string  { return "gitea" }
 
 type feedEvent struct {
+	ID      int64 `json:"id"`
 	ActUser struct {
 		Login string `json:"login"`
 	} `json:"act_user"`
@@ -57,38 +65,25 @@ func (s Source) Collect(ctx context.Context, dateRange activity.Range) ([]activi
 		return []activity.Event{}, nil
 	}
 	slog.Info("collecting activity", "source", s.Name())
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, apiURL+"/users/"+url.PathEscape(s.user)+"/activities/feeds", nil)
-	if err != nil {
-		return nil, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if err := signRequest(req); err != nil {
-		return nil, err
-	}
 	client := &http.Client{
 		Transport: &http.Transport{
 			TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, //nolint:gosec
 		},
 	}
-	resp, err := client.Do(req)
+	feed, err := s.fetchFeed(ctx, client, apiURL, dateRange)
 	if err != nil {
 		return nil, err
-	}
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	if err != nil {
-		return nil, err
-	}
-	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
-		return nil, fmt.Errorf("request failed: statuscode %s", resp.Status)
 	}
 
-	var feed []feedEvent
-	if err := json.Unmarshal(body, &feed); err != nil {
-		return nil, fmt.Errorf("decode feed: %w", err)
-	}
 	events := make([]activity.Event, 0, len(feed))
+	seen := make(map[int64]bool, len(feed))
 	for _, item := range feed {
+		if item.ID != 0 {
+			if seen[item.ID] {
+				continue
+			}
+			seen[item.ID] = true
+		}
 		if item.ActUser.Login != s.user {
 			continue
 		}
@@ -109,6 +104,90 @@ func (s Source) Collect(ctx context.Context, dateRange activity.Range) ([]activi
 	filtered := dateRange.Filter(events)
 	slog.Info("collected activity", "source", s.Name(), "events", len(events), "filtered", len(filtered))
 	return filtered, nil
+}
+
+// fetchFeed retrieves the activity feed day by day. Gitea's feed endpoint only
+// accepts a single date, so one query is needed per day in the range.
+func (s Source) fetchFeed(ctx context.Context, client *http.Client, apiURL string, dateRange activity.Range) ([]feedEvent, error) {
+	var feed []feedEvent
+	days := feedDates(dateRange)
+	for _, day := range days {
+		for page := 1; page <= maxFeedPages; page++ {
+			items, err := s.fetchFeedPage(ctx, client, apiURL, day, page)
+			if err != nil {
+				return nil, err
+			}
+			feed = append(feed, items...)
+			if len(items) < feedPageSize {
+				break
+			}
+		}
+	}
+	slog.Debug("fetched activity feed", "source", s.Name(), "days", len(days), "events", len(feed))
+	return feed, nil
+}
+
+func (s Source) fetchFeedPage(ctx context.Context, client *http.Client, apiURL, day string, page int) ([]feedEvent, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, feedURL(apiURL, s.user, day, page), nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := signRequest(req); err != nil {
+		return nil, err
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode < http.StatusOK || resp.StatusCode >= http.StatusMultipleChoices {
+		return nil, fmt.Errorf("request failed: statuscode %s", resp.Status)
+	}
+	var feed []feedEvent
+	if err := json.Unmarshal(body, &feed); err != nil {
+		return nil, fmt.Errorf("decode feed: %w", err)
+	}
+	return feed, nil
+}
+
+func feedURL(apiURL, user, day string, page int) string {
+	query := url.Values{
+		"page":  {strconv.Itoa(page)},
+		"limit": {strconv.Itoa(feedPageSize)},
+	}
+	if day != "" {
+		query.Set("date", day)
+	}
+	return apiURL + "/users/" + url.PathEscape(user) + "/activities/feeds?" + query.Encode()
+}
+
+// feedDates returns the server-side dates to query. Gitea interprets the date in
+// its own timezone, so a day of margin is taken on both sides; events are
+// filtered on their exact timestamp afterwards.
+func feedDates(dateRange activity.Range) []string {
+	if dateRange.From == nil || dateRange.To == nil {
+		return []string{""}
+	}
+	start := truncateDay(*dateRange.From).AddDate(0, 0, -1)
+	end := truncateDay(*dateRange.To).AddDate(0, 0, 1)
+	if days := int(end.Sub(start).Hours() / 24); days > maxFeedDays {
+		slog.Warn("date range too large for gitea feed; limiting range", "source", "gitea", "days", days, "max", maxFeedDays)
+		start = end.AddDate(0, 0, -maxFeedDays)
+	}
+	days := make([]string, 0, int(end.Sub(start).Hours()/24))
+	for day := start; day.Before(end); day = day.AddDate(0, 0, 1) {
+		days = append(days, day.Format("2006-01-02"))
+	}
+	return days
+}
+
+func truncateDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), 0, 0, 0, 0, t.Location())
 }
 
 func commitEvents(item feedEvent) ([]activity.Event, error) {

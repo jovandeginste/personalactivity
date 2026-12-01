@@ -24,6 +24,9 @@ const (
 	attrTitle  = "title"
 	attrType   = "type"
 	attrURL    = "url"
+
+	maxSearchPages = 10
+	maxEventPages  = 3
 )
 
 type Source struct {
@@ -56,12 +59,12 @@ func (s Source) Collect(ctx context.Context, dateRange activity.Range) ([]activi
 
 	login := user.GetLogin()
 
-	events, seenSHAs, err := collectCommits(ctx, client, login)
+	events, seenSHAs, err := collectCommits(ctx, client, login, dateRange)
 	if err != nil {
 		return nil, err
 	}
 
-	feedEvents, err := collectFeedEvents(ctx, client, login, seenSHAs)
+	feedEvents, err := collectFeedEvents(ctx, client, login, seenSHAs, dateRange)
 	if err != nil {
 		return nil, err
 	}
@@ -91,46 +94,75 @@ func (s Source) newClient(host, token string) (*gogithub.Client, error) {
 	return client, nil
 }
 
-func collectCommits(ctx context.Context, client *gogithub.Client, login string) ([]activity.Event, map[string]bool, error) {
+func collectCommits(ctx context.Context, client *gogithub.Client, login string, dateRange activity.Range) ([]activity.Event, map[string]bool, error) {
 	opts := &gogithub.SearchOptions{
 		Sort:           "author-date",
 		Order:          "desc",
 		TextMatch:      false,
 		AdvancedSearch: nil,
 		SearchType:     "",
-		ListOptions:    gogithub.ListOptions{Page: 0, PerPage: 100},
+		ListOptions:    gogithub.ListOptions{Page: 1, PerPage: 100},
 	}
 
-	result, _, err := client.Search.Commits(ctx, "author:"+login, opts)
-	if err != nil {
-		return nil, nil, fmt.Errorf("search GitHub commits: %w", err)
-	}
+	query := commitQuery(login, dateRange)
+	events := make([]activity.Event, 0, opts.PerPage)
+	seenSHAs := make(map[string]bool, opts.PerPage)
 
-	events := make([]activity.Event, 0, len(result.Commits))
-	seenSHAs := make(map[string]bool, len(result.Commits))
+	for page := 1; page <= maxSearchPages; page++ {
+		opts.Page = page
 
-	for _, item := range result.Commits {
-		sha := item.GetSHA()
-		if sha != "" {
-			seenSHAs[sha] = true
+		result, resp, err := client.Search.Commits(ctx, query, opts)
+		if err != nil {
+			return nil, nil, fmt.Errorf("search GitHub commits: %w", err)
 		}
 
-		msg := strings.TrimSpace(item.GetCommit().GetMessage())
-		events = append(events, activity.Event{
-			Date:    commitDate(item.GetCommit()),
-			Source:  sourceName,
-			Topic:   item.GetRepository().GetFullName(),
-			Summary: firstLine(msg),
-			Attributes: map[string]string{
-				attrType:  "commit",
-				attrSHA:   sha,
-				"message": msg,
-				attrURL:   item.GetHTMLURL(),
-			},
-		})
+		for _, item := range result.Commits {
+			sha := item.GetSHA()
+			if sha != "" {
+				seenSHAs[sha] = true
+			}
+
+			msg := strings.TrimSpace(item.GetCommit().GetMessage())
+			events = append(events, activity.Event{
+				Date:    commitDate(item.GetCommit()),
+				Source:  sourceName,
+				Topic:   item.GetRepository().GetFullName(),
+				Summary: firstLine(msg),
+				Attributes: map[string]string{
+					attrType:  "commit",
+					attrSHA:   sha,
+					"message": msg,
+					attrURL:   item.GetHTMLURL(),
+				},
+			})
+		}
+
+		if len(result.Commits) < opts.PerPage || resp.NextPage == 0 {
+			break
+		}
 	}
 
 	return events, seenSHAs, nil
+}
+
+// commitQuery limits the search to commits authored in the requested range.
+// GitHub only understands day granularity, so the range is widened to whole
+// days and trimmed on the exact timestamps by the caller.
+func commitQuery(login string, dateRange activity.Range) string {
+	query := "author:" + login
+	switch {
+	case dateRange.From != nil && dateRange.To != nil:
+		query += fmt.Sprintf(" author-date:%s..%s", searchDate(*dateRange.From), searchDate(*dateRange.To))
+	case dateRange.From != nil:
+		query += " author-date:>=" + searchDate(*dateRange.From)
+	case dateRange.To != nil:
+		query += " author-date:<" + searchDate(dateRange.To.AddDate(0, 0, 1))
+	}
+	return query
+}
+
+func searchDate(t time.Time) string {
+	return t.Format("2006-01-02")
 }
 
 func commitDate(commit *gogithub.Commit) time.Time {
@@ -141,26 +173,39 @@ func commitDate(commit *gogithub.Commit) time.Time {
 	return commit.GetCommitter().GetDate().Time
 }
 
-func collectFeedEvents(ctx context.Context, client *gogithub.Client, login string, seenSHAs map[string]bool) ([]activity.Event, error) {
-	opts := &gogithub.ListOptions{Page: 0, PerPage: 100}
+func collectFeedEvents(ctx context.Context, client *gogithub.Client, login string, seenSHAs map[string]bool, dateRange activity.Range) ([]activity.Event, error) {
+	opts := &gogithub.ListOptions{Page: 1, PerPage: 100}
 
-	ghEvents, _, err := client.Activity.ListEventsPerformedByUser(ctx, login, false, opts)
-	if err != nil {
-		return nil, fmt.Errorf("fetch GitHub user events: %w", err)
-	}
+	events := make([]activity.Event, 0, opts.PerPage)
+	for page := 1; page <= maxEventPages; page++ {
+		opts.Page = page
 
-	events := make([]activity.Event, 0, len(ghEvents))
-	for _, item := range ghEvents {
-		if actor := item.GetActor().GetLogin(); actor != "" && !strings.EqualFold(actor, login) {
-			continue
-		}
-
-		converted, err := convertEvent(item, seenSHAs)
+		ghEvents, resp, err := client.Activity.ListEventsPerformedByUser(ctx, login, false, opts)
 		if err != nil {
-			return nil, err
+			return nil, fmt.Errorf("fetch GitHub user events: %w", err)
 		}
 
-		events = append(events, converted...)
+		for _, item := range ghEvents {
+			if actor := item.GetActor().GetLogin(); actor != "" && !strings.EqualFold(actor, login) {
+				continue
+			}
+
+			converted, err := convertEvent(item, seenSHAs)
+			if err != nil {
+				return nil, err
+			}
+
+			events = append(events, converted...)
+		}
+
+		if len(ghEvents) < opts.PerPage || resp.NextPage == 0 {
+			break
+		}
+
+		// The feed is ordered newest first, so stop once a page reaches past the range.
+		if dateRange.From != nil && ghEvents[len(ghEvents)-1].GetCreatedAt().Time.Before(*dateRange.From) {
+			break
+		}
 	}
 
 	return events, nil
