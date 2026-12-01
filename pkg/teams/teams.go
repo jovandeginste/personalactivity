@@ -12,7 +12,10 @@ import (
 	"github.com/jovandeginste/teams-tui/pkg/archive"
 )
 
-const sourceName = "teams"
+const (
+	sourceName = "teams"
+	directChat = "direct chat"
+)
 
 type Source struct {
 	path string
@@ -51,6 +54,7 @@ func (s Source) Collect(ctx context.Context, dateRange activity.Range) ([]activi
 	}
 
 	events := make([]activity.Event, 0, len(msgs))
+	selfID := selfAuthor(msgs)
 	for _, msg := range msgs {
 		if msg.Direction != "sent" && msg.Direction != "received" {
 			continue
@@ -60,7 +64,7 @@ func (s Source) Collect(ctx context.Context, dateRange activity.Range) ([]activi
 			continue
 		}
 
-		events = append(events, toEvent(msg))
+		events = append(events, toEvent(msg, selfID))
 	}
 
 	slog.Info("collected activity", "source", s.Name(), "events", len(msgs), "filtered", len(events))
@@ -68,18 +72,66 @@ func (s Source) Collect(ctx context.Context, dateRange activity.Range) ([]activi
 	return events, nil
 }
 
-func toEvent(msg archive.Message) activity.Event {
+// selfAuthor returns the author who sent most messages. The archive stores both
+// sides of a conversation, so the local user is the dominant sender. It returns
+// an empty string when there is no clear majority, so an unexpected sender is
+// never mistaken for the user.
+func selfAuthor(msgs []archive.Message) string {
+	counts := make(map[string]int)
+	total := 0
+
+	for _, msg := range msgs {
+		if msg.Direction == "sent" && msg.AuthorID != "" {
+			counts[msg.AuthorID]++
+			total++
+		}
+	}
+
+	var self string
+
+	for authorID, count := range counts {
+		if count > counts[self] {
+			self = authorID
+		}
+	}
+
+	if counts[self]*2 <= total {
+		return ""
+	}
+
+	return self
+}
+
+func toEvent(msg archive.Message, selfID string) activity.Event {
 	topic := msg.ChannelName
 	if topic == "" {
 		topic = msg.ChannelID
 	}
 
+	if topic != "" && msg.ChannelType == directChat {
+		topic = "Chat with " + topic
+	}
+
+	direction := msg.Direction
+	fromMe := selfID != "" && msg.AuthorID == selfID
+
+	if selfID != "" {
+		if fromMe {
+			direction = "sent"
+		} else {
+			direction = "received"
+		}
+	}
+
 	contentLine := strings.Join(strings.Fields(msg.Content), " ")
 	summary := contentLine
 
-	if msg.AuthorName != "" && contentLine != "" {
+	switch {
+	case fromMe && contentLine != "":
+		summary = "Me: " + contentLine
+	case msg.AuthorName != "" && contentLine != "":
 		summary = msg.AuthorName + ": " + contentLine
-	} else if msg.AuthorName != "" {
+	case msg.AuthorName != "":
 		summary = msg.AuthorName
 	}
 
@@ -99,7 +151,7 @@ func toEvent(msg archive.Message) activity.Event {
 			"channel_id":   msg.ChannelID,
 			"channel":      msg.ChannelName,
 			"channel_type": msg.ChannelType,
-			"direction":    msg.Direction,
+			"direction":    direction,
 			"author_id":    msg.AuthorID,
 			"author":       msg.AuthorName,
 			"content":      strings.TrimSpace(msg.Content),
